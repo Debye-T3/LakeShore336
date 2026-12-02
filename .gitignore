@@ -27,3 +27,7 @@ dist/
 build/
 *.spec
 .worktrees/
+
+# Local AI assistant instructions (all directories, case-insensitive)
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
