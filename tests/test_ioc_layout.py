@@ -3,10 +3,15 @@ import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import sys
+
 import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = str(ROOT / "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
 
 
 def read(path: str) -> str:
@@ -266,16 +271,15 @@ def test_startup_and_scan_contracts_match_phase_one_polling():
 def test_phase_one_deferred_scope_stays_out_of_the_database_and_boot():
     db = read("ls336App/Db/ls336.db")
 
-    for exact_name in [
-        '"$(P)Loop1:INPUT")',
-        '"$(P)Loop1:PID:P")',
-        '"$(P)Loop1:PID:I")',
-        '"$(P)Loop1:PID:D")',
+    for pv_name in [
+        "$(P)Loop1:INPUT",
+        "$(P)Loop1:CTRL:APPLY",
+        "$(P)Loop1:PID:APPLY",
+        "$(P)LOG:START",
     ]:
-        assert exact_name not in db
+        assert pv_name in db
 
-    for pv_name in ["APPLY", "CTRL:ENABLE", "WARMUP"]:
-        assert f"$(P){pv_name}" not in db
+    assert "$(P)WARMUP" not in db
 
 
 def test_phase_one_safety_layout_uses_invalid_helpers_without_drv_limits():
@@ -296,12 +300,16 @@ def test_phase_one_safety_layout_uses_invalid_helpers_without_drv_limits():
     ]:
         assert snippet in db
 
-    assert db.count('field(DISS, "INVALID")') == 4
+    assert db.count('field(DISS, "INVALID")') == 9
     for pv_name in [
         "$(P)Loop1:SETP",
         "$(P)Loop1:RAMP:ENABLE",
         "$(P)Loop1:RAMP:RATE",
         "$(P)Loop1:RANGE",
+        "$(P)Loop1:CTRL:INPUT",
+        "$(P)Loop1:CTRL:SETP",
+        "$(P)Loop1:CTRL:RAMP:RATE",
+        "$(P)Loop1:CTRL:RANGE",
     ]:
         block = record_block(db, pv_name)
         assert 'field(DRVH,' not in block
@@ -493,11 +501,13 @@ def test_web_dashboard_auto_archives_temperature_logs_with_maintenance_controls(
         "/api/maintenance/login",
         "/api/pid",
         "LS336_MAINT_PASSWORD",
-        "PID 1,",
+        "client.set_pid",
         "pid_write",
         "Content-Disposition",
     ]:
         assert snippet in dashboard
+
+    assert "PID 1," in read("ls336App/protocol/ls336.proto")
 
     for snippet in [
         "timestamp_iso",
@@ -597,40 +607,36 @@ def test_web_dashboard_keeps_command_inputs_separate_from_readbacks():
     assert "pendingControlRequest" in demo
 
 
-def test_serial_control_writes_only_control_commands_with_pacing(monkeypatch):
-    dashboard = load_web_dashboard()
-    writes: list[str] = []
-    sleeps: list[float] = []
+def test_serial_control_writes_only_control_commands_with_pacing():
+    proto = read("ls336App/protocol/ls336.proto")
+    apply_block = proto.split("applyControl {", 1)[1].split("\n}", 1)[0]
+    cset_idx = apply_block.index('out "CSET 1,')
+    range_idx = apply_block.index('out "RANGE 1,')
+    ramp_idx = apply_block.index('out "RAMP 1,')
+    setp_idx = apply_block.index('out "SETP 1,')
+    assert cset_idx < range_idx < ramp_idx < setp_idx
+    assert apply_block.count("wait 150;") >= 3
+    assert "PID 1," not in apply_block
 
-    class FakeSerialClient(dashboard.LakeShoreSerialClient):
+    import ls336_direct_dashboard as direct
+
+    writes: list[str] = []
+
+    class FakeDirectClient(direct.LakeShoreSerialClient):
         def __init__(self) -> None:
-            self._lock = dashboard.threading.RLock()
+            self._lock = direct.threading.Lock()
             self.cold_input = "A"
             self.sample_input = "B"
             self.control_input = "B"
 
-        def _raw_write(self, command: str) -> None:
+        def write(self, command: str) -> None:
             writes.append(command)
 
-        def read_all(self) -> dict[str, str]:
-            return {
-                "setpoint": "95.000",
-                "ramp_enable": "On",
-                "ramp_rate": "1.250",
-                "heater_range_raw": "2",
-                "heater_range": "Medium",
-            }
-
-    monkeypatch.setattr(dashboard.time, "sleep", lambda seconds: sleeps.append(seconds))
-
-    values = FakeSerialClient().set_control(95.0, 1.25, 2, "B", "A", "A")
-
-    assert writes == ["CSET 1,A,1,1", "RANGE 1,2", "RAMP 1,1,1.250", "SETP 1,95.000"]
-    assert "PID 1," not in " ".join(writes)
-    assert sleeps == [dashboard.COMMAND_PACE_SECONDS] * 4
-    assert values["requested_setpoint"] == "95.000"
-    assert values["requested_ramp_rate"] == "1.250"
-    assert values["requested_heater_range_raw"] == "2"
+    client = FakeDirectClient()
+    client.configure_inputs("B", "A", "A")
+    client.set_ramp(1.25, enable=1)
+    client.set_setpoint(95.0)
+    assert writes == ["CSET 1,A,1,1", "RAMP 1,1,1.250", "SETP 1,95.000"]
 
 
 def test_portable_build_script_creates_clean_verified_offline_package():
@@ -654,7 +660,7 @@ def test_portable_smoke_test_checks_pages_control_and_archiving():
         "--port",
         "--timeout",
         "/maintenance",
-        "/api/ports",
+        "/api/config",
         "/api/connect",
         "/api/control",
         "/api/log/status",
@@ -669,18 +675,17 @@ def test_documentation_matches_current_public_workflow():
     tutorial = read("docs/operator_tutorial_zh.md")
 
     for heading in [
-        "## Phase 1 IOC Scope",
+        "## IOC and Python Client Roles",
         "## Public PVs",
-        "## Phase 1 IOC Behavior",
+        "## IOC Control and Access Behavior",
         "## Safety Limits",
         "## Hardware Commissioning Checklist",
     ]:
         assert heading in readme
 
     for snippet in [
-        "server-side CSV archiving",
-        "starts recording automatically",
-        "ordinary operator page only shows recording status",
+        "archive worker starts and writes the first row immediately",
+        "LOG:START",
         "DOWNLOAD CSV",
         "ls336_temperature_YYYYMMDD.csv",
         "Beijing-time daily pattern",
@@ -688,24 +693,24 @@ def test_documentation_matches_current_public_workflow():
         "LS336_MAINT_PASSWORD",
         "ls336-maint",
         "/maintenance",
-        "PID writes require confirmation",
+        "PID values through the IOC",
         "meta.json",
     ]:
         assert snippet in readme
 
-    phase_one_scope = readme.split("## Phase 1 IOC Scope", 1)[1].split("## Target Setup", 1)[0]
+    roles_section = readme.split("## IOC and Python Client Roles", 1)[1].split("## Target Setup", 1)[0]
     for snippet in [
-        "sole hardware connection owner",
-        "IOC is stopped",
-        "logger",
-        "EPICS records",
-        "OUTMODE? 1",
-        "LS336:Loop1:INPUT_RBV",
+        "only process that opens the controller's serial port",
+        "ls336_direct_dashboard.py",
         "CSET",
+        "RANGE",
+        "RAMP",
+        "SETP",
+        "LOG:*",
     ]:
-        assert snippet in phase_one_scope
+        assert snippet in roles_section
 
-    public_pvs = readme.split("## Public PVs", 1)[1].split("## Phase 1 IOC Behavior", 1)[0]
+    public_pvs = readme.split("## Public PVs", 1)[1].split("## IOC Control and Access Behavior", 1)[0]
     for snippet in [
         "LS336:IDN",
         "LS336:Input:A:TEMP_RBV",
@@ -715,6 +720,7 @@ def test_documentation_matches_current_public_workflow():
         "LS336:ColdHead:TEMP_RBV",
         "LS336:Sample:TEMP_RBV",
         "LS336:Loop1:INPUT_RBV",
+        "LS336:Loop1:CTRL:APPLY",
         "LS336:Loop1:SETP",
         "LS336:Loop1:SETP_RBV",
         "LS336:Loop1:RAMP:ENABLE",
@@ -735,22 +741,22 @@ def test_documentation_matches_current_public_workflow():
     ]:
         assert snippet in public_pvs
 
-    phase_one_behavior = readme.split("## Phase 1 IOC Behavior", 1)[1].split("## Safety Limits", 1)[0]
+    ioc_behavior = readme.split("## IOC Control and Access Behavior", 1)[1].split("## Safety Limits", 1)[0]
     for snippet in [
         "SETP",
         "RAMP",
         "RANGE",
         "PINI",
-        "raw numeric staging",
-        "enum labels",
+        "raw numeric PVs",
+        "Display labels remain on the authoritative `_RBV` records",
         "LS336:Loop1:SETP_RBV",
         "LS336:Loop1:RAMP:ENABLE_RBV",
         "LS336:Loop1:RAMP:RATE_RBV",
         "LS336:Loop1:RANGE_RBV",
         "RAMP? 1",
-        "locked StreamDevice transaction",
+        "access.acf",
     ]:
-        assert snippet in phase_one_behavior
+        assert snippet in ioc_behavior
 
     safety_limits = readme.split("## Safety Limits", 1)[1].split("## Build On Linux", 1)[0]
     for snippet in [
@@ -760,7 +766,7 @@ def test_documentation_matches_current_public_workflow():
         "0..10 K/min",
         "LS336:Loop1:RANGE",
         "exactly `0`, `1`, `2`, or `3`",
-        "SDIS",
+        "PID apply accepts P `0.1..1000`",
         "zero serial output",
         "SETP",
         "RAMP",
@@ -804,16 +810,16 @@ def test_documentation_matches_current_public_workflow():
         assert snippet in commissioning
 
     for snippet in [
-        "温度日志归档",
-        "连接成功后会自动开始记录",
+        "CSV 日志",
+        "每 2 秒写一行",
         "北京时间",
         "Asia/Shanghai",
         "logs/",
         "meta.json",
         "维护页面",
         "LS336_MAINT_PASSWORD",
-        "PID 写入属于高风险维护操作",
-        "CSV 没有写入",
+        "PID 写入需要登录和网页二次确认",
+        "日志没有增加",
     ]:
         assert snippet in tutorial
 

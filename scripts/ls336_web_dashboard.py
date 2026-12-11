@@ -14,12 +14,12 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TIMEOUT = 2.0
 DEFAULT_MAINT_PASSWORD = "ls336-maint"
@@ -30,7 +30,10 @@ if getattr(sys, "frozen", False):
 else:
     ROOT = Path(__file__).resolve().parents[1]
     LOG_DIR = ROOT / "logs"
-BEIJING_TZ = ZoneInfo("Asia/Shanghai")
+try:
+    BEIJING_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    BEIJING_TZ = timezone(timedelta(hours=8))
 INPUT_CHANNELS = ("A", "B", "C", "D")
 RANGE_LABELS = {"0": "Off", "1": "Low", "2": "Medium", "3": "High"}
 
@@ -624,7 +627,7 @@ class ArchiveWorker:
             return "recording"
         return "paused" if self.archive.csv_path else "stopped"
 
-    def _publish_status(self, state_override: str | None = None, heartbeat: bool) -> None:
+    def _publish_status(self, state_override: str | None = None, heartbeat: bool = False) -> None:
         if heartbeat:
             self._heartbeat = (self._heartbeat + 1) & 0x7FFFFFFF
         state_name = state_override or self._state_name()
